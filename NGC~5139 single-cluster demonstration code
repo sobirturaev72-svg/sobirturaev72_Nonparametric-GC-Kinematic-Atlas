@@ -1,0 +1,1472 @@
+%% ========================================================================
+%  NGC 5139 / OMEGA CEN NON-PARAMETRIC KINEMATIC ATLAS PIPELINE
+%  SINGLE-CLUSTER DEMONSTRATION CODE
+%
+%  Scientific role
+%  ---------------
+%  This script is the NGC 5139 / omega Cen version of the population-level
+%  non-parametric kinematic atlas pipeline.  It is an empirical, model-light
+%  diagnostic code.  It does not solve a dynamical mass model.  It measures
+%  whether the observed projected velocity-dispersion profile sigma(R) shows
+%  statistically supported radial transition structure.
+%
+%  Main diagnostics
+%  ----------------
+%      DeltaBIC_break  : BIC evidence for a broken-slope profile
+%      R_cp            : BIC-selected changepoint radius
+%      gamma_single    : global logarithmic slope dlog(sigma)/dlog(R)
+%      gamma_in        : inner logarithmic slope
+%      gamma_out       : outer logarithmic slope
+%      Delta_gamma     : gamma_out - gamma_in
+%      KTS             : kinematic-transition significance
+%      logKCI          : integrated kinematic concentration index
+%      SourceFlag      : source-composition flag
+%      FinalClass      : reliability-based atlas class
+%
+%  %  Robustness tests
+%  ----------------
+%      1. Parametric bootstrap uncertainty propagation
+%      2. Jackknife sensitivity
+%      3. Weighted local-linear smoothing stability
+%      4. Source-family consistency: RV, W15, K18, VB21, PM-like subsets
+%      5. Outer-bin leverage sensitivity test
+%      6. Smooth-profile synthetic false-positive test for this sampling
+%
+%  Data source family mapping in this script
+%  -----------------------------------------
+%      RV    : line-of-sight radial-velocity dispersion
+%      W15   : proper-motion-based or compiled PM-like dispersion source
+%      K18   : kinematic source family K18
+%      VB21  : outer compiled velocity-dispersion constraint
+%
+%  Required MATLAB toolboxes
+%  -------------------------
+%  Base MATLAB only.  No Optimization, Statistics, Curve Fitting, or Machine
+%  Learning toolbox is required.
+%
+%  Output directory
+%  ----------------
+%      outputs_NGC5139_nonparametric_atlas/
+%          tables/
+%          figures/
+%
+%  Author: <S.J. Turaev>
+%  Date  : <14.05.2026>
+%% ========================================================================
+clear; clc; close all;
+%% ============================= CONFIG ===================================
+cfg = struct();
+% Output directories
+cfg.outputDir = 'outputs_NGC5139_nonparametric_atlas';
+cfg.tableDir  = fullfile(cfg.outputDir, 'tables');
+cfg.figDir    = fullfile(cfg.outputDir, 'figures');
+ensure_dir(cfg.outputDir);
+ensure_dir(cfg.tableDir);
+ensure_dir(cfg.figDir);
+% Adopted catalogue/scaling values for NGC 5139 / omega Cen.
+% The distance, mass, M/L, and half-light/half-mass radii are set to the
+% Baumgardt catalogue values used for homogeneous atlas scaling.
+cfg.clusterName = 'NGC5139';
+cfg.commonName  = 'Omega Cen';
+cfg.RA_deg = 201.69699;
+cfg.Dec_deg = -47.47947;
+cfg.distance_kpc = 5.43;
+cfg.distance_err_kpc = 0.05;
+cfg.galactocentric_distance_kpc = 6.50;
+cfg.galactocentric_distance_err_kpc = 0.01;
+cfg.mass_Msun = 3.94e6;
+cfg.mass_err_Msun = 0.02e6;
+cfg.ML_V = 2.80;
+cfg.ML_V_err = 0.10;
+cfg.Vmag = 3.50;
+cfg.Vmag_err = 0.04;
+cfg.rc_pc = 4.30;
+cfg.rh_light_pc = 7.56;
+cfg.rh_mass_pc  = 10.42;
+cfg.rt_pc = 208.60;
+cfg.sigma0_kms = 18.0;
+cfg.vesc_kms = 62.2;
+cfg.FeH = -1.53;   % representative literature/Harris-like value; omega Cen is multi-metallic
+cfg.pc_per_arcsec = cfg.distance_kpc * 1000.0 / 206265.0;
+cfg.rc_arcsec = cfg.rc_pc / cfg.pc_per_arcsec;
+cfg.rh_light_arcsec = cfg.rh_light_pc / cfg.pc_per_arcsec;
+cfg.rh_mass_arcsec  = cfg.rh_mass_pc  / cfg.pc_per_arcsec;
+cfg.rt_arcsec = cfg.rt_pc / cfg.pc_per_arcsec;
+% Main profile choice.
+% Options:
+%   'ALL'       : all rows, including RV + W15 + K18 + VB21
+%   'RV_ONLY'   : line-of-sight radial velocities only
+%   'W15_ONLY'  : W15 source only
+%   'K18_ONLY'  : K18 source only
+%   'VB21_ONLY' : VB21 source only
+%   'PM_ONLY'   : PM-like source family; here W15 only by default
+cfg.useProfile = 'ALL';
+% Source-family definitions for this cluster.
+cfg.pmSourceLabels = ["W15"];
+cfg.losSourceLabels = ["RV"];
+cfg.outerSourceLabels = ["VB21"];
+cfg.additionalKinematicLabels = ["K18"];
+% Minimum bin requirements
+cfg.minBinsFull = 8;
+cfg.minBinsPreferred = 12;
+cfg.minBinsEachSide = 4;
+% Monte Carlo settings
+cfg.nBootstrap = 2000;
+cfg.nSynthetic = 1000;
+cfg.randomSeed = 5139;
+rng(cfg.randomSeed);
+% BIC/KTS thresholds
+cfg.BIC_none = 2;
+cfg.BIC_weak = 6;
+cfg.BIC_moderate = 10;
+cfg.KTS_weak = 1;
+cfg.KTS_moderate = 2;
+cfg.KTS_strong = 3;
+% Coverage thresholds
+cfg.coverage_good = 1.0;
+cfg.coverage_limited = 0.75;
+% Error model.  For omega Cen, source heterogeneity can be significant.
+% Keep zero for a strict formal run; use 0.03--0.05 for a systematic-floor run.
+cfg.errorFloorFraction = 0.00;
+cfg.sourceOffsetSystematic_kms = 0.00;
+% Bootstrap settings
+cfg.bootstrapUseAsymmetricErrors = true;
+% Smoothing/stability settings
+cfg.loessSpan = 0.35;
+% Outer-bin leverage settings
+% The test sequentially removes the outermost 1, 2, and 3 radial bins.
+cfg.outerRemoveMax = 3;
+
+% Sensitivity thresholds for the outer-bin leverage diagnostic.
+% A profile is flagged if the outer-bin removal changes Delta_gamma
+% by more than max(absolute threshold, relative threshold × |Delta_gamma|).
+cfg.outerDeltaGammaAbsThreshold = 0.10;
+cfg.outerDeltaGammaRelThreshold = 0.50;
+
+% If a profile that initially satisfies at least probable evidence
+% falls below the probable thresholds after outer-bin removal,
+% it is flagged as outer-bin sensitive.
+cfg.outerRequireProbableRetention = true;
+% KCI integration settings
+cfg.KCI_innerMax = 0.5;
+cfg.KCI_outerMax = 1.0;
+cfg.KCI_use_rh = 'light';   % 'light' or 'mass'
+% Figures
+cfg.exportPDF = true;
+cfg.exportPNG = true;
+cfg.pngDPI = 450;
+cfg.fontName = 'Times New Roman';
+cfg.fontSize = 10;
+cfg.columnWidthIn = 3.45;
+cfg.wideWidthIn = 7.15;
+cfg.figHeightIn = 3.25;
+cfg.wideHeightIn = 4.75;
+set_global_plot_style(cfg);
+fprintf('\n============================================================\n');
+fprintf(' NON-PARAMETRIC KINEMATIC ATLAS PIPELINE: %s / %s\n', cfg.clusterName, cfg.commonName);
+fprintf('============================================================\n');
+%% ============================= DATA ======================================
+Traw = get_ngc5139_velocity_dispersion_table(cfg);
+Traw = audit_and_prepare_table(Traw, cfg);
+Tall  = select_profile(Traw, 'ALL', cfg);
+Trv   = select_profile(Traw, 'RV_ONLY', cfg);
+Tw15  = select_profile(Traw, 'W15_ONLY', cfg);
+Tk18  = select_profile(Traw, 'K18_ONLY', cfg);
+Tvb21 = select_profile(Traw, 'VB21_ONLY', cfg);
+Tpm   = select_profile(Traw, 'PM_ONLY', cfg);
+Tmain = select_profile(Traw, cfg.useProfile, cfg);
+fprintf('Selected main profile       : %s\n', cfg.useProfile);
+fprintf('Number of retained bins     : %d\n', height(Tmain));
+fprintf('Radial range                : %.2f -- %.2f arcsec\n', min(Tmain.R_arcsec), max(Tmain.R_arcsec));
+fprintf('Physical radial range       : %.3f -- %.3f pc\n', min(Tmain.R_pc), max(Tmain.R_pc));
+fprintf('Rmax/rh_light               : %.3f\n', max(Tmain.R_pc)/cfg.rh_light_pc);
+fprintf('Source families             : %s\n', strjoin(unique(Tmain.Type)', '+'));
+%% ====================== MAIN NON-PARAMETRIC DIAGNOSTIC ===================
+mainDiag = run_nonparametric_diagnostic(Tmain, cfg, 'main');
+%% ====================== BOOTSTRAP UNCERTAINTY ============================
+fprintf('\nRunning bootstrap uncertainty propagation (%d realisations)...\n', cfg.nBootstrap);
+bootT = run_bootstrap_diagnostics(Tmain, cfg);
+bootSummary = summarise_bootstrap(bootT);
+mainDiag = attach_bootstrap_summary(mainDiag, bootSummary);
+%% ====================== JACKKNIFE SENSITIVITY ============================
+fprintf('Running jackknife sensitivity test...\n');
+jackT = run_jackknife_diagnostics(Tmain, cfg);
+jackSummary = summarise_jackknife(jackT, mainDiag);
+mainDiag = attach_jackknife_summary(mainDiag, jackSummary);
+%% ====================== SMOOTHING STABILITY ==============================
+fprintf('Running smoothing stability check...\n');
+smoothDiag = run_smoothing_stability(Tmain, cfg);
+mainDiag.Smooth_gamma_global = smoothDiag.gamma_global;
+mainDiag.Smooth_gamma_inner  = smoothDiag.gamma_inner;
+mainDiag.Smooth_gamma_outer  = smoothDiag.gamma_outer;
+mainDiag.Smooth_Delta_gamma  = smoothDiag.Delta_gamma;
+mainDiag.Smooth_R_cp_arcsec  = smoothDiag.R_cp_arcsec;
+mainDiag.Smooth_method       = string(smoothDiag.method);
+mainDiag.Smooth_abs_DeltaGamma_diff = abs(mainDiag.Delta_gamma - smoothDiag.Delta_gamma);
+%% ====================== SOURCE-FAMILY CONSISTENCY ========================
+fprintf('Running source-family consistency tests...\n');
+sourceT = run_source_family_tests(Trv, Tw15, Tk18, Tvb21, Tpm, cfg);
+sourceSummary = summarise_source_consistency(sourceT, mainDiag, cfg);
+mainDiag.SourceFlag = string(sourceSummary.SourceFlag);
+mainDiag.SourceConsistencyFlag = string(sourceSummary.SourceConsistencyFlag);
+mainDiag.RV_gamma_global = sourceSummary.RV_gamma_global;
+mainDiag.W15_gamma_global = sourceSummary.W15_gamma_global;
+mainDiag.K18_gamma_global = sourceSummary.K18_gamma_global;
+mainDiag.VB21_gamma_global = sourceSummary.VB21_gamma_global;
+mainDiag.PM_gamma_global = sourceSummary.PM_gamma_global;
+mainDiag.RV_PM_gamma_difference = sourceSummary.RV_PM_gamma_difference;
+mainDiag.RV_W15_gamma_difference = sourceSummary.RV_W15_gamma_difference;
+mainDiag.K18_W15_gamma_difference = sourceSummary.K18_W15_gamma_difference;
+
+%% ====================== OUTER-BIN LEVERAGE TEST ==========================
+fprintf('Running outer-bin leverage sensitivity test...\n');
+outerT = run_outer_bin_leverage(Tmain, mainDiag, cfg);
+outerSummary = summarise_outer_bin_leverage(outerT, mainDiag, cfg);
+mainDiag = attach_outer_bin_summary(mainDiag, outerSummary);
+
+%% ====================== SYNTHETIC FALSE-POSITIVE CHECK ===================
+fprintf('Running smooth-profile false-positive test for NGC 5139 sampling...\n');
+synT = run_synthetic_false_positive_test(Tmain, cfg);
+synSummary = summarise_synthetic_false_positive(synT);
+mainDiag.Synthetic_robust_FPR = synSummary.robust_FPR;
+mainDiag.Synthetic_probable_or_robust_FPR = synSummary.probable_or_robust_FPR;
+mainDiag.Synthetic_median_DeltaBIC_smooth = synSummary.median_DeltaBIC;
+mainDiag.Synthetic_median_KTS_smooth = synSummary.median_KTS;
+%% ====================== FINAL CLASSIFICATION =============================
+mainDiag.FinalClass = string(classify_final(mainDiag, cfg));
+mainDiag.BICFlag = string(flag_bic(mainDiag.DeltaBIC_break, cfg));
+mainDiag.KTSFlag = string(flag_kts(mainDiag.KTS, cfg));
+mainDiag.CoverageFlag = string(flag_coverage(mainDiag.Coverage_Rmax_rh, cfg));
+mainDiag.ErrorFlag = string(flag_error_quality(mainDiag.Median_rel_error));
+mainDiag.N_bins_flag = string(flag_nbins(mainDiag.N_bins, cfg));
+mainDiag.Interpretation = string(make_interpretation_text(mainDiag));
+%% ====================== SAVE OUTPUTS =====================================
+diagT = struct2table(mainDiag, 'AsArray', true);
+writetable(Traw, fullfile(cfg.tableDir, 'ngc5139_velocity_dispersion_input_clean.csv'));
+writetable(Tmain, fullfile(cfg.tableDir, 'ngc5139_main_profile_used.csv'));
+writetable(diagT, fullfile(cfg.tableDir, 'ngc5139_nonparametric_diagnostics.csv'));
+writetable(bootT, fullfile(cfg.tableDir, 'ngc5139_bootstrap_diagnostics.csv'));
+writetable(jackT, fullfile(cfg.tableDir, 'ngc5139_jackknife_diagnostics.csv'));
+writetable(sourceT, fullfile(cfg.tableDir, 'ngc5139_source_family_diagnostics.csv'));
+writetable(outerT, fullfile(cfg.tableDir, 'ngc5139_outer_bin_leverage_test.csv'));
+writetable(synT, fullfile(cfg.tableDir, 'ngc5139_synthetic_false_positive_test.csv'));
+write_latex_tables(Tmain, diagT, sourceT, cfg);
+write_readme(mainDiag, cfg);
+%% ====================== FIGURES ==========================================
+plot_profile_with_fits(Tmain, mainDiag, cfg);
+plot_bic_curve(Tmain, mainDiag, cfg);
+plot_bootstrap_distributions(bootT, mainDiag, cfg);
+plot_jackknife_sensitivity(jackT, mainDiag, cfg);
+plot_outer_bin_leverage(outerT, mainDiag, cfg);
+plot_source_family_profiles(Trv, Tw15, Tk18, Tvb21, mainDiag, cfg);
+plot_synthetic_false_positive(synT, cfg);
+plot_summary_diagnostic_panel(Tmain, bootT, sourceT, mainDiag, cfg);
+%% ====================== PRINT SUMMARY ====================================
+print_final_summary(mainDiag, cfg);
+fprintf('\n============================================================\n');
+fprintf(' ALL OUTPUTS SAVED TO: %s\n', cfg.outputDir);
+fprintf('============================================================\n');
+%% ========================================================================
+% DATA FUNCTIONS
+%% ========================================================================
+function T = get_ngc5139_velocity_dispersion_table(cfg)
+    % NGC 5139 / omega Cen velocity-dispersion profile.
+    % Columns:
+    % R_arcsec, NStar, sigma_kms, err_up_kms, err_low_kms, TypeCode
+    % TypeCode:
+    %   1 = RV
+    %   2 = W15
+    %   3 = K18
+    %   4 = VB21
+    % Missing NStar values are entered as NaN.
+    raw = [ ...
+        2.28     25  18.40  1.99  1.99  2; ...
+        3.90    NaN  22.82  1.97  1.74  3; ...
+        4.33     34  20.78  2.08  2.08  2; ...
+        6.02     61  23.66  1.53  1.53  2; ...
+        7.10    NaN  18.23  1.25  1.15  3; ...
+        7.87     61  21.08  1.26  1.26  2; ...
+        9.47     61  20.90  1.23  1.23  2; ...
+       11.40    NaN  17.57  0.79  0.74  3; ...
+       12.40    200  20.43  0.67  0.67  2; ...
+       16.13    201  20.78  0.74  0.74  2; ...
+       18.20    NaN  18.22  0.53  0.53  3; ...
+       18.78    200  19.67  0.78  0.78  2; ...
+       28.80    NaN  18.41  0.33  0.34  3; ...
+       29.91   2232  19.25  0.20  0.20  2; ...
+       40.23    200  19.54  1.02  0.94  1; ...
+       43.94   2232  18.97  0.21  0.21  2; ...
+       45.40    NaN  17.98  0.22  0.22  3; ...
+       54.51   2232  18.63  0.21  0.21  2; ...
+       63.38   2232  18.28  0.19  0.19  2; ...
+       68.90    NaN  18.09  0.21  0.21  3; ...
+       71.50   2232  18.50  0.20  0.20  2; ...
+       76.20    200  17.65  0.93  0.85  1; ...
+       78.80   2232  18.19  0.20  0.20  2; ...
+       85.65   2231  17.88  0.19  0.19  2; ...
+       92.19   2232  17.55  0.18  0.18  2; ...
+       98.41   2232  17.70  0.19  0.19  2; ...
+      100.22    200  15.97  0.84  0.77  1; ...
+      104.18   2232  17.47  0.20  0.20  2; ...
+      109.72   2232  16.70  0.18  0.18  2; ...
+      110.90    NaN  16.61  0.24  0.22  3; ...
+      115.15   2232  17.31  0.18  0.18  2; ...
+      120.67   2232  17.08  0.20  0.20  2; ...
+      121.02    200  15.07  0.79  0.73  1; ...
+      125.90   2231  16.95  0.18  0.18  2; ...
+      131.32   2232  16.81  0.17  0.17  2; ...
+      136.88   2232  16.55  0.18  0.18  2; ...
+      137.77    200  15.14  0.80  0.73  1; ...
+      142.98   2232  16.38  0.17  0.17  2; ...
+      150.20   2232  16.11  0.17  0.17  2; ...
+      150.50    500  16.40  0.55  0.51  4; ...
+      156.41    200  15.14  0.80  0.73  1; ...
+      162.18   2232  16.08  0.15  0.15  2; ...
+      177.90    200  14.85  0.78  0.72  1; ...
+      204.99    200  14.25  0.75  0.69  1; ...
+      228.86    500  14.81  0.49  0.47  4; ...
+      234.30    200  14.32  0.75  0.69  1; ...
+      236.84   2232  15.62  0.17  0.17  2; ...
+      262.10    200  12.88  0.68  0.62  1; ...
+      273.98    500  13.99  0.46  0.44  4; ...
+      289.06    200  14.02  0.73  0.68  1; ...
+      311.98    500  13.75  0.46  0.43  4; ...
+      318.30    200  12.53  0.66  0.61  1; ...
+      344.67    500  13.71  0.46  0.43  4; ...
+      351.90    200  13.26  0.70  0.64  1; ...
+      378.47    500  11.98  0.40  0.38  4; ...
+      393.38    200  11.49  0.60  0.56  1; ...
+      409.93    500  12.38  0.41  0.39  4; ...
+      437.87    500  11.96  0.40  0.38  4; ...
+      440.61    200  12.48  0.66  0.60  1; ...
+      465.67    500  12.40  0.41  0.39  4; ...
+      491.58    200  11.81  0.62  0.57  1; ...
+      496.41    500  12.58  0.41  0.40  4; ...
+      529.88    500  11.41  0.38  0.36  4; ...
+      549.46    200  11.29  0.59  0.55  1; ...
+      564.21    500  11.36  0.38  0.36  4; ...
+      602.90    500  11.02  0.36  0.35  4; ...
+      614.34    200  10.66  0.56  0.52  1; ...
+      641.98    500  11.05  0.37  0.35  4; ...
+      685.55    500  10.55  0.35  0.33  4; ...
+      698.61    200   9.88  0.52  0.48  1; ...
+      733.17    500  10.35  0.34  0.33  4; ...
+      777.68    500   9.09  0.31  0.29  4; ...
+      804.83    200   9.88  0.52  0.48  1; ...
+      824.21    500   9.23  0.31  0.30  4; ...
+      885.95    500   9.54  0.32  0.31  4; ...
+      938.01    200   9.41  0.50  0.46  1; ...
+     1126.12    500   8.35  0.27  0.26  4; ...
+     1173.57    200   8.04  0.43  0.39  1; ...
+     1747.28    193   7.42  0.40  0.38  1; ...
+     1773.66    172   6.13  0.36  0.33  4];
+    R_arcsec = raw(:,1);
+    NStar = raw(:,2);
+    sigma_kms = raw(:,3);
+    err_up_kms = raw(:,4);
+    err_low_kms = raw(:,5);
+    TypeCode = raw(:,6);
+    Type = strings(size(TypeCode));
+    Type(TypeCode == 1) = "RV";
+    Type(TypeCode == 2) = "W15";
+    Type(TypeCode == 3) = "K18";
+    Type(TypeCode == 4) = "VB21";
+    R_pc = R_arcsec .* cfg.pc_per_arcsec;
+    err_sym_kms = 0.5 .* (err_up_kms + err_low_kms);
+    T = table(R_arcsec, R_pc, NStar, sigma_kms, ...
+              err_up_kms, err_low_kms, err_sym_kms, Type);
+end
+function T = audit_and_prepare_table(T, cfg)
+    good = isfinite(T.R_arcsec) & isfinite(T.sigma_kms) & isfinite(T.err_sym_kms) & ...
+           T.R_arcsec > 0 & T.sigma_kms > 0 & T.err_sym_kms > 0;
+    T = T(good, :);
+    [~, idx] = sort(T.R_arcsec);
+    T = T(idx, :);
+    T.rel_error = T.err_sym_kms ./ T.sigma_kms;
+    T.err_eff_kms = sqrt(T.err_sym_kms.^2 + (cfg.errorFloorFraction .* T.sigma_kms).^2);
+    if cfg.sourceOffsetSystematic_kms > 0
+        T.err_eff_kms = sqrt(T.err_eff_kms.^2 + cfg.sourceOffsetSystematic_kms.^2);
+    end
+    T.logR = log10(T.R_arcsec);
+    T.logSigma = log10(T.sigma_kms);
+    T.err_logSigma = T.err_eff_kms ./ (T.sigma_kms .* log(10));
+end
+function Tsel = select_profile(T, mode, cfg)
+    switch upper(mode)
+        case 'ALL'
+            Tsel = T;
+        case 'RV_ONLY'
+            Tsel = T(T.Type == "RV", :);
+        case 'W15_ONLY'
+            Tsel = T(T.Type == "W15", :);
+        case 'K18_ONLY'
+            Tsel = T(T.Type == "K18", :);
+        case 'VB21_ONLY'
+            Tsel = T(T.Type == "VB21", :);
+        case 'PM_ONLY'
+            Tsel = T(ismember(T.Type, cfg.pmSourceLabels), :);
+        case 'OUTER_ONLY'
+            Tsel = T(ismember(T.Type, cfg.outerSourceLabels), :);
+        otherwise
+            error('Unknown select_profile mode: %s', mode);
+    end
+end
+%% ========================================================================
+% CORE NON-PARAMETRIC DIAGNOSTICS
+%% ========================================================================
+function diag = run_nonparametric_diagnostic(T, cfg, label)
+    if height(T) < cfg.minBinsFull
+        diag = empty_diag(label);
+        diag.N_bins = height(T);
+        return;
+    end
+    x = T.logR;
+    y = T.logSigma;
+    ey = T.err_logSigma;
+    n = numel(x);
+    single = weighted_line_fit(x, y, ey);
+    chi2_single = single.chi2;
+    BIC_single = chi2_single + 2*log(n);
+    cands = cfg.minBinsEachSide:(n-cfg.minBinsEachSide);
+    bicVals = nan(size(cands));
+    chiVals = nan(size(cands));
+    ginVals = nan(size(cands));
+    goutVals = nan(size(cands));
+    ginErrVals = nan(size(cands));
+    goutErrVals = nan(size(cands));
+    for ii = 1:numel(cands)
+        c = cands(ii);
+        in = 1:c;
+        out = (c+1):n;
+        fitIn = weighted_line_fit(x(in), y(in), ey(in));
+        fitOut = weighted_line_fit(x(out), y(out), ey(out));
+        chi = fitIn.chi2 + fitOut.chi2;
+        bic = chi + 4*log(n);
+        chiVals(ii) = chi;
+        bicVals(ii) = bic;
+        ginVals(ii) = fitIn.slope;
+        goutVals(ii) = fitOut.slope;
+        ginErrVals(ii) = fitIn.slopeErr;
+        goutErrVals(ii) = fitOut.slopeErr;
+    end
+    [BIC_broken_min, bestIdx] = min(bicVals);
+    cBest = cands(bestIdx);
+    Rcp = T.R_arcsec(cBest);
+    gamma_in = ginVals(bestIdx);
+    gamma_out = goutVals(bestIdx);
+    gamma_in_err = ginErrVals(bestIdx);
+    gamma_out_err = goutErrVals(bestIdx);
+    Delta_gamma = gamma_out - gamma_in;
+    Delta_gamma_err = sqrt(gamma_in_err.^2 + gamma_out_err.^2);
+    KTS = abs(Delta_gamma) ./ Delta_gamma_err;
+    DeltaBIC = BIC_single - BIC_broken_min;
+    diag = struct();
+    diag.Cluster = string(cfg.clusterName);
+    diag.CommonName = string(cfg.commonName);
+    diag.ProfileLabel = string(label);
+    diag.N_bins = n;
+    diag.R_min_arcsec = min(T.R_arcsec);
+    diag.R_max_arcsec = max(T.R_arcsec);
+    diag.R_min_pc = min(T.R_pc);
+    diag.R_max_pc = max(T.R_pc);
+    diag.Coverage_Rmax_rh = max(T.R_pc) / get_rh_pc(cfg);
+    diag.Median_rel_error = median(T.rel_error, 'omitnan');
+    diag.gamma_single = single.slope;
+    diag.gamma_single_err = single.slopeErr;
+    diag.BIC_single = BIC_single;
+    diag.BIC_broken = BIC_broken_min;
+    diag.DeltaBIC_break = DeltaBIC;
+    diag.R_cp_arcsec = Rcp;
+    diag.R_cp_pc = Rcp * cfg.pc_per_arcsec;
+    diag.cBest_index = cBest;
+    diag.gamma_in = gamma_in;
+    diag.gamma_in_err = gamma_in_err;
+    diag.gamma_out = gamma_out;
+    diag.gamma_out_err = gamma_out_err;
+    diag.Delta_gamma = Delta_gamma;
+    diag.Delta_gamma_err = Delta_gamma_err;
+    diag.KTS = KTS;
+    diag.chi2_single = chi2_single;
+    diag.chi2_broken = chiVals(bestIdx);
+    diag.reduced_chi2_single = chi2_single / max(n-2,1);
+    diag.reduced_chi2_broken = chiVals(bestIdx) / max(n-4,1);
+    diag.logKCI = compute_logKCI(T, cfg);
+    diag.SourceTypes = string(strjoin(unique(T.Type)', '+'));
+    diag.BIC_curve_c_index = cands(:);
+    diag.BIC_curve_R_arcsec = T.R_arcsec(cands);
+    diag.BIC_curve_values = bicVals(:);
+end
+function diag = empty_diag(label)
+    diag = struct();
+    diag.ProfileLabel = string(label);
+    diag.N_bins = 0;
+    diag.DeltaBIC_break = NaN;
+    diag.R_cp_arcsec = NaN;
+    diag.gamma_in = NaN;
+    diag.gamma_out = NaN;
+    diag.Delta_gamma = NaN;
+    diag.KTS = NaN;
+    diag.logKCI = NaN;
+end
+function fit = weighted_line_fit(x, y, ey)
+    x = x(:); y = y(:); ey = ey(:);
+    good = isfinite(x) & isfinite(y) & isfinite(ey) & ey > 0;
+    x = x(good); y = y(good); ey = ey(good);
+    n = numel(x);
+    if n < 2
+        fit.slope = NaN; fit.intercept = NaN; fit.slopeErr = NaN; fit.interceptErr = NaN; fit.chi2 = NaN;
+        return;
+    end
+    A = [x, ones(n,1)];
+    w = 1 ./ ey.^2;
+    Aw = A .* sqrt(w);
+    yw = y .* sqrt(w);
+    coeff = Aw \ yw;
+    yfit = A * coeff;
+    resid = (y - yfit) ./ ey;
+    covMat = inv(A' * diag(w) * A);
+    fit.slope = coeff(1);
+    fit.intercept = coeff(2);
+    fit.slopeErr = sqrt(abs(covMat(1,1)));
+    fit.interceptErr = sqrt(abs(covMat(2,2)));
+    fit.chi2 = sum(resid.^2);
+    fit.yfit = yfit;
+end
+function logKCI = compute_logKCI(T, cfg)
+    rh = get_rh_arcsec(cfg);
+    r1 = min(T.R_arcsec);
+    rMid = cfg.KCI_innerMax * rh;
+    rOut = cfg.KCI_outerMax * rh;
+    if max(T.R_arcsec) < rOut || min(T.R_arcsec) > rMid
+        logKCI = NaN;
+        return;
+    end
+    Rgrid = logspace(log10(max(r1, min(T.R_arcsec))), log10(min(rOut, max(T.R_arcsec))), 500)';
+    logSig = interp1(T.logR, T.logSigma, log10(Rgrid), 'pchip', NaN);
+    sig = 10.^logSig;
+    good = isfinite(sig);
+    Rgrid = Rgrid(good);
+    sig = sig(good);
+    inner = Rgrid >= r1 & Rgrid <= rMid;
+    outer = Rgrid > rMid & Rgrid <= rOut;
+    if sum(inner) < 5 || sum(outer) < 5
+        logKCI = NaN;
+        return;
+    end
+    Ein = trapz(Rgrid(inner), sig(inner).^2);
+    Eout = trapz(Rgrid(outer), sig(outer).^2);
+    logKCI = log10(Ein ./ Eout);
+end
+function rh = get_rh_pc(cfg)
+    if strcmpi(cfg.KCI_use_rh, 'mass')
+        rh = cfg.rh_mass_pc;
+    else
+        rh = cfg.rh_light_pc;
+    end
+end
+function rh = get_rh_arcsec(cfg)
+    if strcmpi(cfg.KCI_use_rh, 'mass')
+        rh = cfg.rh_mass_arcsec;
+    else
+        rh = cfg.rh_light_arcsec;
+    end
+end
+%% ========================================================================
+% BOOTSTRAP
+%% ========================================================================
+function bootT = run_bootstrap_diagnostics(T, cfg)
+    nBoot = cfg.nBootstrap;
+    rows = nan(nBoot, 9);
+    for b = 1:nBoot
+        Tb = T;
+        sig = perturb_sigma(T, cfg);
+        Tb.sigma_kms = sig;
+        Tb = audit_and_prepare_table(Tb(:, {'R_arcsec','R_pc','NStar','sigma_kms','err_up_kms','err_low_kms','err_sym_kms','Type'}), cfg);
+        d = run_nonparametric_diagnostic(Tb, cfg, sprintf('boot_%d', b));
+        rows(b,:) = [d.R_cp_arcsec, d.gamma_in, d.gamma_out, d.Delta_gamma, d.KTS, d.DeltaBIC_break, d.logKCI, d.reduced_chi2_single, d.reduced_chi2_broken];
+    end
+    bootT = array2table(rows, 'VariableNames', { ...
+        'R_cp_arcsec','gamma_in','gamma_out','Delta_gamma','KTS','DeltaBIC_break','logKCI','red_chi2_single','red_chi2_broken'});
+end
+function sig = perturb_sigma(T, cfg)
+    sig = T.sigma_kms;
+    for i = 1:height(T)
+        if cfg.bootstrapUseAsymmetricErrors
+            z = randn;
+            if z >= 0
+                err = T.err_up_kms(i);
+            else
+                err = T.err_low_kms(i);
+            end
+            sig(i) = T.sigma_kms(i) + z * err;
+        else
+            sig(i) = T.sigma_kms(i) + randn * T.err_eff_kms(i);
+        end
+        sig(i) = max(sig(i), 0.05*T.sigma_kms(i));
+    end
+end
+function s = summarise_bootstrap(B)
+    s = struct();
+    vars = B.Properties.VariableNames;
+    for i = 1:numel(vars)
+        v = vars{i};
+        x = B.(v);
+        s.([v '_median']) = median(x, 'omitnan');
+        s.([v '_std']) = std(x, 'omitnan');
+        s.([v '_p16']) = prctile(x, 16);
+        s.([v '_p84']) = prctile(x, 84);
+    end
+end
+function diag = attach_bootstrap_summary(diag, s)
+    diag.R_cp_boot_median = s.R_cp_arcsec_median;
+    diag.R_cp_boot_std = s.R_cp_arcsec_std;
+    diag.R_cp_boot_p16 = s.R_cp_arcsec_p16;
+    diag.R_cp_boot_p84 = s.R_cp_arcsec_p84;
+    diag.gamma_in_boot_std = s.gamma_in_std;
+    diag.gamma_out_boot_std = s.gamma_out_std;
+    diag.Delta_gamma_boot_median = s.Delta_gamma_median;
+    diag.Delta_gamma_boot_std = s.Delta_gamma_std;
+    diag.KTS_boot_median = s.KTS_median;
+    diag.KTS_boot_std = s.KTS_std;
+    diag.DeltaBIC_boot_median = s.DeltaBIC_break_median;
+    diag.DeltaBIC_boot_std = s.DeltaBIC_break_std;
+    diag.logKCI_boot_median = s.logKCI_median;
+    diag.logKCI_boot_std = s.logKCI_std;
+end
+%% ========================================================================
+% JACKKNIFE
+%% ========================================================================
+function jackT = run_jackknife_diagnostics(T, cfg)
+    n = height(T);
+    rows = nan(n, 10);
+    removedType = strings(n,1);
+    for i = 1:n
+        Tj = T;
+        removedType(i) = Tj.Type(i);
+        Tj(i,:) = [];
+        d = run_nonparametric_diagnostic(Tj, cfg, sprintf('jack_%d', i));
+        rows(i,:) = [i, T.R_arcsec(i), T.sigma_kms(i), d.R_cp_arcsec, d.gamma_in, d.gamma_out, d.Delta_gamma, d.KTS, d.DeltaBIC_break, d.logKCI];
+    end
+    jackT = array2table(rows, 'VariableNames', { ...
+        'RemovedIndex','Removed_R_arcsec','Removed_sigma_kms','R_cp_arcsec','gamma_in','gamma_out','Delta_gamma','KTS','DeltaBIC_break','logKCI'});
+    jackT.RemovedType = removedType;
+    jackT = movevars(jackT, 'RemovedType', 'After', 'Removed_sigma_kms');
+end
+function s = summarise_jackknife(J, mainDiag)
+    s = struct();
+    s.Delta_gamma_std = std(J.Delta_gamma, 'omitnan');
+    s.KTS_std = std(J.KTS, 'omitnan');
+    s.DeltaBIC_std = std(J.DeltaBIC_break, 'omitnan');
+    s.R_cp_std = std(J.R_cp_arcsec, 'omitnan');
+    s.max_abs_Delta_gamma_change = max(abs(J.Delta_gamma - mainDiag.Delta_gamma), [], 'omitnan');
+    s.max_abs_KTS_change = max(abs(J.KTS - mainDiag.KTS), [], 'omitnan');
+    s.max_abs_DeltaBIC_change = max(abs(J.DeltaBIC_break - mainDiag.DeltaBIC_break), [], 'omitnan');
+    s.sensitive = s.max_abs_Delta_gamma_change > max(0.10, abs(mainDiag.Delta_gamma)*0.5) || ...
+                  s.max_abs_DeltaBIC_change > 10;
+end
+function diag = attach_jackknife_summary(diag, s)
+    diag.Jack_Delta_gamma_std = s.Delta_gamma_std;
+    diag.Jack_KTS_std = s.KTS_std;
+    diag.Jack_DeltaBIC_std = s.DeltaBIC_std;
+    diag.Jack_R_cp_std = s.R_cp_std;
+    diag.Jack_max_abs_Delta_gamma_change = s.max_abs_Delta_gamma_change;
+    diag.Jack_max_abs_KTS_change = s.max_abs_KTS_change;
+    diag.Jack_max_abs_DeltaBIC_change = s.max_abs_DeltaBIC_change;
+    diag.JackknifeSensitive = s.sensitive;
+end
+%% ========================================================================
+% SMOOTHING STABILITY
+%% ========================================================================
+function sd = run_smoothing_stability(T, cfg)
+    x = T.logR;
+    y = T.logSigma;
+    n = numel(x);
+    spanN = max(5, round(cfg.loessSpan*n));
+    ys = local_weighted_smooth(x, y, T.err_logSigma, spanN);
+    Ts = T;
+    Ts.logSigma = ys;
+    Ts.sigma_kms = 10.^ys;
+    Ts.err_up_kms = T.err_eff_kms;
+    Ts.err_low_kms = T.err_eff_kms;
+    Ts.err_sym_kms = T.err_eff_kms;
+    Ts = audit_and_prepare_table(Ts(:, {'R_arcsec','R_pc','NStar','sigma_kms','err_up_kms','err_low_kms','err_sym_kms','Type'}), cfg);
+    d = run_nonparametric_diagnostic(Ts, cfg, 'smoothed');
+    sd = struct();
+    sd.method = 'weighted_local_linear_LOESS';
+    sd.gamma_global = d.gamma_single;
+    sd.gamma_inner = d.gamma_in;
+    sd.gamma_outer = d.gamma_out;
+    sd.Delta_gamma = d.Delta_gamma;
+    sd.R_cp_arcsec = d.R_cp_arcsec;
+end
+function ys = local_weighted_smooth(x, y, ey, spanN)
+    x = x(:); y = y(:); ey = ey(:);
+    n = numel(x);
+    ys = nan(n,1);
+    for i = 1:n
+        [~, order] = sort(abs(x - x(i)));
+        idx = order(1:min(spanN,n));
+        xi = x(idx); yi = y(idx); eyi = ey(idx);
+        dx = abs(xi - x(i));
+        h = max(dx);
+        if h == 0
+            wloc = ones(size(dx));
+        else
+            u = dx ./ h;
+            wloc = (1 - u.^3).^3;
+            wloc(u >= 1) = 0;
+        end
+        werr = 1 ./ eyi.^2;
+        w = wloc .* werr;
+        A = [xi - x(i), ones(size(xi))];
+        Aw = A .* sqrt(w);
+        yw = yi .* sqrt(w);
+        c = Aw \ yw;
+        ys(i) = c(2);
+    end
+end
+
+%% ========================================================================
+% OUTER-BIN LEVERAGE
+%% ========================================================================
+
+function outerT = run_outer_bin_leverage(T, mainDiag, cfg)
+    % Sequentially remove the outermost 1, 2, ..., outerRemoveMax bins
+    % and rerun the full non-parametric diagnostic.
+    %
+    % This quantifies whether the inferred transition is dominated by the
+    % last few radial bins.
+
+    n = height(T);
+    maxRemoveAllowed = n - cfg.minBinsFull;
+
+    if maxRemoveAllowed < 1
+        outerT = table();
+        return;
+    end
+
+    kMax = min(cfg.outerRemoveMax, maxRemoveAllowed);
+
+    rows = nan(kMax, 13);
+    evidenceClass = strings(kMax,1);
+
+    for k = 1:kMax
+
+        % Remove the k outermost bins
+        Tk = T(1:end-k, :);
+
+        % Rerun the full diagnostic
+        d = run_nonparametric_diagnostic(Tk, cfg, sprintf('outer_minus_%d', k));
+
+        removedFrom = T.R_arcsec(end-k+1);
+        removedTo   = T.R_arcsec(end);
+
+        rows(k,:) = [ ...
+            k, ...
+            height(Tk), ...
+            removedFrom, ...
+            removedTo, ...
+            max(Tk.R_arcsec), ...
+            d.R_cp_arcsec, ...
+            d.gamma_in, ...
+            d.gamma_out, ...
+            d.Delta_gamma, ...
+            d.KTS, ...
+            d.DeltaBIC_break, ...
+            d.logKCI, ...
+            d.Coverage_Rmax_rh ...
+        ];
+
+        evidenceClass(k) = string(classify_evidence_only(d, cfg));
+    end
+
+    outerT = array2table(rows, 'VariableNames', { ...
+        'N_outer_bins_removed', ...
+        'N_bins_remaining', ...
+        'Removed_outer_Rmin_arcsec', ...
+        'Removed_outer_Rmax_arcsec', ...
+        'New_Rmax_arcsec', ...
+        'R_cp_arcsec', ...
+        'gamma_in', ...
+        'gamma_out', ...
+        'Delta_gamma', ...
+        'KTS', ...
+        'DeltaBIC_break', ...
+        'logKCI', ...
+        'Coverage_Rmax_rh' ...
+    });
+
+    outerT.EvidenceClass = evidenceClass;
+
+    % Changes relative to the direct full-profile solution
+    outerT.Delta_gamma_change = outerT.Delta_gamma - mainDiag.Delta_gamma;
+    outerT.Abs_Delta_gamma_change = abs(outerT.Delta_gamma_change);
+
+    outerT.R_cp_change_arcsec = outerT.R_cp_arcsec - mainDiag.R_cp_arcsec;
+    outerT.Abs_R_cp_change_arcsec = abs(outerT.R_cp_change_arcsec);
+
+    outerT.KTS_change = outerT.KTS - mainDiag.KTS;
+    outerT.Abs_KTS_change = abs(outerT.KTS_change);
+
+    outerT.DeltaBIC_change = outerT.DeltaBIC_break - mainDiag.DeltaBIC_break;
+    outerT.Abs_DeltaBIC_change = abs(outerT.DeltaBIC_change);
+end
+
+
+function s = summarise_outer_bin_leverage(outerT, mainDiag, cfg)
+    % Summarise outer-bin leverage sensitivity.
+
+    s = struct();
+
+    if isempty(outerT) || height(outerT) == 0
+        s.Outer_S_out = NaN;
+        s.Outer_max_abs_R_cp_change = NaN;
+        s.Outer_max_abs_KTS_change = NaN;
+        s.Outer_max_abs_DeltaBIC_change = NaN;
+        s.OuterSignFlip = false;
+        s.OuterEvidenceChanged = false;
+        s.OuterLostProbableEvidence = false;
+        s.OuterBinSensitive = false;
+        s.OuterMainEvidenceClass = string(classify_evidence_only(mainDiag, cfg));
+        return;
+    end
+
+    % Main leverage metric used in the manuscript:
+    % S_out = max |Delta_gamma^(-k_out) - Delta_gamma|
+    s.Outer_S_out = max(outerT.Abs_Delta_gamma_change, [], 'omitnan');
+
+    % Additional monitoring quantities
+    s.Outer_max_abs_R_cp_change = max(outerT.Abs_R_cp_change_arcsec, [], 'omitnan');
+    s.Outer_max_abs_KTS_change = max(outerT.Abs_KTS_change, [], 'omitnan');
+    s.Outer_max_abs_DeltaBIC_change = max(outerT.Abs_DeltaBIC_change, [], 'omitnan');
+
+    % Sign change in Delta_gamma
+    mainSign = sign(mainDiag.Delta_gamma);
+    outerSigns = sign(outerT.Delta_gamma);
+
+    if mainSign == 0 || ~isfinite(mainSign)
+        s.OuterSignFlip = false;
+    else
+        s.OuterSignFlip = any(outerSigns .* mainSign < 0);
+    end
+
+    % Evidence-level class change
+    mainEvidence = string(classify_evidence_only(mainDiag, cfg));
+    s.OuterMainEvidenceClass = mainEvidence;
+    s.OuterEvidenceChanged = any(outerT.EvidenceClass ~= mainEvidence);
+
+    % Determine whether a cluster that originally has at least probable
+    % evidence falls below probable thresholds after outer-bin removal.
+    mainIsProbableOrStronger = ...
+        strcmp(mainEvidence, "robust_evidence") || ...
+        strcmp(mainEvidence, "probable_evidence");
+
+    if cfg.outerRequireProbableRetention && mainIsProbableOrStronger
+        lostBIC = outerT.DeltaBIC_break < cfg.BIC_weak;
+        lostKTS = outerT.KTS < cfg.KTS_moderate;
+        s.OuterLostProbableEvidence = any(lostBIC | lostKTS);
+    else
+        s.OuterLostProbableEvidence = false;
+    end
+
+    % Delta_gamma sensitivity criterion
+    absThreshold = cfg.outerDeltaGammaAbsThreshold;
+    relThreshold = cfg.outerDeltaGammaRelThreshold * max(abs(mainDiag.Delta_gamma), eps);
+    effectiveThreshold = max(absThreshold, relThreshold);
+
+    slopeSensitive = s.Outer_S_out > effectiveThreshold;
+
+    % Final outer-bin sensitivity flag
+    s.OuterBinSensitive = ...
+        slopeSensitive || ...
+        s.OuterSignFlip || ...
+        s.OuterLostProbableEvidence;
+end
+
+
+function diag = attach_outer_bin_summary(diag, s)
+    diag.Outer_S_out = s.Outer_S_out;
+    diag.Outer_max_abs_R_cp_change = s.Outer_max_abs_R_cp_change;
+    diag.Outer_max_abs_KTS_change = s.Outer_max_abs_KTS_change;
+    diag.Outer_max_abs_DeltaBIC_change = s.Outer_max_abs_DeltaBIC_change;
+    diag.OuterSignFlip = s.OuterSignFlip;
+    diag.OuterEvidenceChanged = s.OuterEvidenceChanged;
+    diag.OuterLostProbableEvidence = s.OuterLostProbableEvidence;
+    diag.OuterBinSensitive = s.OuterBinSensitive;
+    diag.OuterMainEvidenceClass = string(s.OuterMainEvidenceClass);
+end
+%% ========================================================================
+% SOURCE FAMILY TESTS
+%% ========================================================================
+function sourceT = run_source_family_tests(Trv, Tw15, Tk18, Tvb21, Tpm, cfg)
+    profiles = {'RV_ONLY','W15_ONLY','K18_ONLY','VB21_ONLY','PM_ONLY'};
+    Ts = {Trv, Tw15, Tk18, Tvb21, Tpm};
+    rows = [];
+    for i = 1:numel(profiles)
+        T = Ts{i};
+        if height(T) >= cfg.minBinsFull
+            d = run_nonparametric_diagnostic(T, cfg, profiles{i});
+            rows = [rows; height(T), min(T.R_arcsec), max(T.R_arcsec), d.gamma_single, d.gamma_single_err, d.DeltaBIC_break, d.R_cp_arcsec, d.gamma_in, d.gamma_out, d.Delta_gamma, d.KTS, d.logKCI]; %#ok<AGROW>
+        else
+            rows = [rows; height(T), safe_min(T.R_arcsec), safe_max(T.R_arcsec), nan(1,9)]; %#ok<AGROW>
+        end
+    end
+    sourceT = array2table(rows, 'VariableNames', { ...
+        'N_bins','R_min_arcsec','R_max_arcsec','gamma_single','gamma_single_err','DeltaBIC_break','R_cp_arcsec','gamma_in','gamma_out','Delta_gamma','KTS','logKCI'});
+    sourceT.Profile = string(profiles(:));
+    sourceT = movevars(sourceT, 'Profile', 'Before', 'N_bins');
+end
+function s = summarise_source_consistency(sourceT, mainDiag, cfg)
+    s = struct();
+    s.SourceFlag = 'mixed';
+    rv = sourceT(sourceT.Profile == "RV_ONLY", :);
+    w15 = sourceT(sourceT.Profile == "W15_ONLY", :);
+    k18 = sourceT(sourceT.Profile == "K18_ONLY", :);
+    vb21 = sourceT(sourceT.Profile == "VB21_ONLY", :);
+    pm = sourceT(sourceT.Profile == "PM_ONLY", :);
+    s.RV_gamma_global = get_scalar_or_nan(rv, 'gamma_single');
+    s.W15_gamma_global = get_scalar_or_nan(w15, 'gamma_single');
+    s.K18_gamma_global = get_scalar_or_nan(k18, 'gamma_single');
+    s.VB21_gamma_global = get_scalar_or_nan(vb21, 'gamma_single');
+    s.PM_gamma_global = get_scalar_or_nan(pm, 'gamma_single');
+    s.RV_PM_gamma_difference = s.PM_gamma_global - s.RV_gamma_global;
+    s.RV_W15_gamma_difference = s.W15_gamma_global - s.RV_gamma_global;
+    s.K18_W15_gamma_difference = s.W15_gamma_global - s.K18_gamma_global;
+    diffs = [s.RV_PM_gamma_difference, s.RV_W15_gamma_difference, s.K18_W15_gamma_difference];
+    diffs = diffs(isfinite(diffs));
+    if isempty(diffs)
+        s.SourceConsistencyFlag = 'insufficient_subprofile';
+    else
+        maxDiff = max(abs(diffs));
+        if maxDiff < 0.10
+            s.SourceConsistencyFlag = 'consistent';
+        elseif maxDiff < 0.20
+            s.SourceConsistencyFlag = 'mild_offset';
+        else
+            s.SourceConsistencyFlag = 'source_sensitive';
+        end
+    end
+end
+function val = get_scalar_or_nan(T, name)
+    if isempty(T) || height(T) == 0 || ~ismember(name, T.Properties.VariableNames)
+        val = NaN;
+    else
+        val = T.(name)(1);
+    end
+end
+function x = safe_min(v)
+    if isempty(v), x = NaN; else, x = min(v); end
+end
+function x = safe_max(v)
+    if isempty(v), x = NaN; else, x = max(v); end
+end
+
+%% ========================================================================
+% SYNTHETIC FALSE-POSITIVE TEST
+%% ========================================================================
+function synT = run_synthetic_false_positive_test(T, cfg)
+    nSyn = cfg.nSynthetic;
+    x = T.logR;
+    ey = T.err_logSigma;
+    single = weighted_line_fit(T.logR, T.logSigma, T.err_logSigma);
+    y0 = single.slope .* x + single.intercept;
+    rows = nan(nSyn, 6);
+    for s = 1:nSyn
+        y = y0 + randn(size(y0)) .* ey;
+        Ts = T;
+        Ts.logSigma = y;
+        Ts.sigma_kms = 10.^y;
+        Ts.err_up_kms = T.err_eff_kms;
+        Ts.err_low_kms = T.err_eff_kms;
+        Ts.err_sym_kms = T.err_eff_kms;
+        Ts = audit_and_prepare_table(Ts(:, {'R_arcsec','R_pc','NStar','sigma_kms','err_up_kms','err_low_kms','err_sym_kms','Type'}), cfg);
+        d = run_nonparametric_diagnostic(Ts, cfg, 'synthetic_smooth');
+        rows(s,:) = [d.DeltaBIC_break, d.KTS, d.Delta_gamma, d.R_cp_arcsec, d.gamma_in, d.gamma_out];
+    end
+    synT = array2table(rows, 'VariableNames', { ...
+        'DeltaBIC_break','KTS','Delta_gamma','R_cp_arcsec','gamma_in','gamma_out'});
+    synT.IsRobust = synT.DeltaBIC_break >= cfg.BIC_moderate & synT.KTS >= cfg.KTS_strong;
+    synT.IsProbableOrRobust = synT.DeltaBIC_break >= cfg.BIC_weak & synT.KTS >= cfg.KTS_moderate;
+end
+function s = summarise_synthetic_false_positive(S)
+    s = struct();
+    s.robust_FPR = mean(S.IsRobust, 'omitnan');
+    s.probable_or_robust_FPR = mean(S.IsProbableOrRobust, 'omitnan');
+    s.median_DeltaBIC = median(S.DeltaBIC_break, 'omitnan');
+    s.median_KTS = median(S.KTS, 'omitnan');
+end
+%% ========================================================================
+% FLAGS AND CLASSIFICATION
+%% ========================================================================
+function flag = flag_bic(deltaBIC, cfg)
+    if ~isfinite(deltaBIC)
+        flag = 'undefined';
+    elseif deltaBIC < cfg.BIC_none
+        flag = 'none';
+    elseif deltaBIC < cfg.BIC_weak
+        flag = 'weak';
+    elseif deltaBIC < cfg.BIC_moderate
+        flag = 'moderate';
+    else
+        flag = 'strong';
+    end
+end
+function flag = flag_kts(KTS, cfg)
+    if ~isfinite(KTS)
+        flag = 'undefined';
+    elseif KTS < cfg.KTS_weak
+        flag = 'none';
+    elseif KTS < cfg.KTS_moderate
+        flag = 'weak';
+    elseif KTS < cfg.KTS_strong
+        flag = 'moderate';
+    else
+        flag = 'strong';
+    end
+end
+function flag = flag_coverage(CR, cfg)
+    if ~isfinite(CR)
+        flag = 'undefined';
+    elseif CR >= cfg.coverage_good
+        flag = 'good';
+    elseif CR >= cfg.coverage_limited
+        flag = 'limited';
+    else
+        flag = 'poor';
+    end
+end
+function flag = flag_error_quality(ferr)
+    if ~isfinite(ferr)
+        flag = 'undefined';
+    elseif ferr < 0.10
+        flag = 'high';
+    elseif ferr < 0.20
+        flag = 'moderate';
+    else
+        flag = 'low';
+    end
+end
+function flag = flag_nbins(n, cfg)
+    if n >= cfg.minBinsPreferred
+        flag = 'preferred';
+    elseif n >= cfg.minBinsFull
+        flag = 'minimum';
+    else
+        flag = 'insufficient';
+    end
+end
+function cls = classify_final(d, cfg)
+    if d.N_bins < cfg.minBinsFull
+        cls = 'insufficient_bins';
+        return;
+    end
+    coverage = flag_coverage(d.Coverage_Rmax_rh, cfg);
+    if strcmp(coverage, 'poor')
+        cls = 'coverage_limited';
+        return;
+    end
+sourceSensitive = strcmp(d.SourceConsistencyFlag, 'source_sensitive');
+
+outerSensitive = false;
+if isfield(d, 'OuterBinSensitive')
+    outerSensitive = d.OuterBinSensitive;
+end
+
+stabilityPenalty = d.JackknifeSensitive || sourceSensitive || outerSensitive;
+    if d.DeltaBIC_break >= cfg.BIC_moderate && d.KTS >= cfg.KTS_strong && ~stabilityPenalty
+        cls = 'robust_transition';
+    elseif d.DeltaBIC_break >= cfg.BIC_weak && d.KTS >= cfg.KTS_moderate && ~sourceSensitive
+        cls = 'probable_transition';
+    elseif d.DeltaBIC_break >= cfg.BIC_none && d.KTS >= cfg.KTS_moderate
+        cls = 'tentative_transition';
+    elseif d.DeltaBIC_break >= cfg.BIC_weak && d.KTS < cfg.KTS_moderate
+        cls = 'BIC_only';
+    elseif d.DeltaBIC_break < cfg.BIC_none && d.KTS < cfg.KTS_weak
+        cls = 'smooth_profile';
+    else
+        cls = 'inconclusive';
+    end
+end
+function txt = make_interpretation_text(d)
+    switch char(d.FinalClass)
+        case 'robust_transition'
+            txt = 'High-confidence empirical radial kinematic transition; priority target for detailed dynamical modelling.';
+        case 'probable_transition'
+            txt = 'Likely radial kinematic transition; should be checked with source-family and dynamical modelling.';
+        case 'tentative_transition'
+            txt = 'Possible transition, but not strong enough for population-level physical interpretation.';
+        case 'BIC_only'
+            txt = 'Broken-slope model is favoured by BIC, but slope contrast is not sufficiently significant.';
+        case 'smooth_profile'
+            txt = 'Profile is consistent with a smooth single-slope description within the adopted criteria.';
+        case 'coverage_limited'
+            txt = 'Radial coverage is insufficient for outer-profile interpretation.';
+        otherwise
+            txt = 'Classification is inconclusive under the adopted reliability rules.';
+    end
+end
+
+function cls = classify_evidence_only(d, cfg)
+    % Evidence-only classification based solely on DeltaBIC and KTS.
+    % This is used for diagnostic comparisons, not as the final atlas class.
+
+    if ~isfinite(d.DeltaBIC_break) || ~isfinite(d.KTS)
+        cls = 'undefined_evidence';
+        return;
+    end
+
+    if d.DeltaBIC_break >= cfg.BIC_moderate && d.KTS >= cfg.KTS_strong
+        cls = 'robust_evidence';
+
+    elseif d.DeltaBIC_break >= cfg.BIC_weak && d.KTS >= cfg.KTS_moderate
+        cls = 'probable_evidence';
+
+    elseif d.DeltaBIC_break >= cfg.BIC_none && d.KTS >= cfg.KTS_moderate
+        cls = 'tentative_evidence';
+
+    elseif d.DeltaBIC_break >= cfg.BIC_weak && d.KTS < cfg.KTS_moderate
+        cls = 'BIC_only_evidence';
+
+    elseif d.DeltaBIC_break < cfg.BIC_none && d.KTS < cfg.KTS_weak
+        cls = 'smooth_evidence';
+
+    else
+        cls = 'inconclusive_evidence';
+    end
+end
+%% ========================================================================
+% LATEX AND README WRITERS
+%% ========================================================================
+function write_latex_tables(Tmain, diagT, sourceT, cfg)
+    f = fullfile(cfg.tableDir, 'ngc5139_atlas_latex_tables.tex');
+    fid = fopen(f, 'w');
+    if fid < 0
+        warning('Could not write LaTeX tables.');
+        return;
+    end
+    d = diagT(1,:);
+    fprintf(fid, '%% Auto-generated LaTeX tables for NGC 5139 non-parametric atlas example\n\n');
+    fprintf(fid, '\\begin{table}[ht]\n\\centering\n');
+    fprintf(fid, '\\caption{NGC~5139 observational profile summary used in the non-parametric atlas demonstration.}\n');
+    fprintf(fid, '\\label{tab:ngc5139_profile_summary}\n');
+    fprintf(fid, '\\begin{tabular}{lc}\n\\toprule\nQuantity & Value \\\\ \n\\midrule\n');
+    fprintf(fid, 'Number of bins & %d \\\\ \n', d.N_bins);
+    fprintf(fid, 'Radial range & $%.2f$--$%.2f$ arcsec \\\\ \n', d.R_min_arcsec, d.R_max_arcsec);
+    fprintf(fid, 'Physical radial range & $%.3f$--$%.3f$ pc \\\\ \n', d.R_min_pc, d.R_max_pc);
+    fprintf(fid, '$R_{\\max}/r_h$ & $%.3f$ \\\\ \n', d.Coverage_Rmax_rh);
+    fprintf(fid, 'Median relative error & $%.3f$ \\\\ \n', d.Median_rel_error);
+    fprintf(fid, 'Source types & %s \\\\ \n', char(d.SourceTypes));
+    fprintf(fid, '\\bottomrule\n\\end{tabular}\n\\end{table}\n\n');
+    fprintf(fid, '\\begin{table*}[ht]\n\\centering\n');
+    fprintf(fid, '\\caption{NGC~5139 non-parametric kinematic diagnostics.}\n');
+    fprintf(fid, '\\label{tab:ngc5139_nonparametric_diagnostics}\n');
+    fprintf(fid, '\\begin{tabular}{lcccccc}\n\\toprule\n');
+    fprintf(fid, 'Cluster & $R_{\\rm cp}$ & $\\Delta{\\rm BIC}$ & $\\gamma_{\\rm in}$ & $\\gamma_{\\rm out}$ & $\\Delta\\gamma$ & KTS \\\\ \n');
+    fprintf(fid, '\\midrule\n');
+    fprintf(fid, 'NGC~5139 & $%.2f\\pm%.2f$ & $%.2f$ & $%.3f\\pm%.3f$ & $%.3f\\pm%.3f$ & $%.3f\\pm%.3f$ & $%.2f$ \\\\ \n', ...
+        d.R_cp_arcsec, d.R_cp_boot_std, d.DeltaBIC_break, d.gamma_in, d.gamma_in_err, d.gamma_out, d.gamma_out_err, d.Delta_gamma, d.Delta_gamma_err, d.KTS);
+    fprintf(fid, '\\bottomrule\n\\end{tabular}\n\\end{table*}\n\n');
+    fprintf(fid, '\\begin{table}[ht]\n\\centering\n');
+    fprintf(fid, '\\caption{Source-family diagnostics for NGC~5139.}\n');
+    fprintf(fid, '\\label{tab:ngc5139_source_family}\n');
+    fprintf(fid, '\\begin{tabular}{lcccc}\n\\toprule\nProfile & $N$ & $R_{\\min}$--$R_{\\max}$ & $\\gamma$ & $\\Delta{\\rm BIC}$ \\\\ \n\\midrule\n');
+    for i = 1:height(sourceT)
+        fprintf(fid, '%s & %d & $%.2f$--$%.2f$ & $%.3f$ & $%.2f$ \\\\ \n', ...
+            char(sourceT.Profile(i)), sourceT.N_bins(i), sourceT.R_min_arcsec(i), sourceT.R_max_arcsec(i), sourceT.gamma_single(i), sourceT.DeltaBIC_break(i));
+    end
+    fprintf(fid, '\\bottomrule\n\\end{tabular}\n\\end{table}\n\n');
+    fclose(fid);
+end
+function write_readme(d, cfg)
+    f = fullfile(cfg.outputDir, 'README_NGC5139_nonparametric_atlas.txt');
+    fid = fopen(f, 'w');
+    if fid < 0, return; end
+    fprintf(fid, 'NGC 5139 / omega Cen non-parametric kinematic atlas output\n');
+    fprintf(fid, '=========================================================\n\n');
+    fprintf(fid, 'This is an empirical velocity-dispersion profile classifier, not a dynamical mass model.\n\n');
+    fprintf(fid, 'Final class: %s\n', d.FinalClass);
+    fprintf(fid, 'DeltaBIC: %.4f\n', d.DeltaBIC_break);
+    fprintf(fid, 'KTS: %.4f\n', d.KTS);
+    fprintf(fid, 'Delta_gamma: %.4f +/- %.4f\n', d.Delta_gamma, d.Delta_gamma_err);
+    fprintf(fid, 'Outer-bin S_out: %.5f\n', d.Outer_S_out);
+    fprintf(fid, 'Outer-bin sensitive: %s\n', logical_to_text(d.OuterBinSensitive));
+    fprintf(fid, 'Interpretation: %s\n', d.Interpretation);
+    fclose(fid);
+end
+%% ========================================================================
+% FIGURES
+%% ========================================================================
+function plot_profile_with_fits(T, d, cfg)
+    fig = make_fig(cfg.columnWidthIn, cfg.figHeightIn, cfg);
+    ax = axes(fig); hold(ax,'on'); box(ax,'on'); grid(ax,'on');
+    plot_by_source(ax, T);
+    xgrid = linspace(min(T.logR), max(T.logR), 500)';
+    fitSingle = weighted_line_fit(T.logR, T.logSigma, T.err_logSigma);
+    ySingle = fitSingle.slope .* xgrid + fitSingle.intercept;
+    plot(ax, 10.^xgrid, 10.^ySingle, '-', 'Color','k', 'LineWidth',1.4, 'DisplayName','Single slope');
+    c = d.cBest_index;
+    Tin = T(1:c,:);
+    Tout = T(c+1:end,:);
+    fitIn = weighted_line_fit(Tin.logR, Tin.logSigma, Tin.err_logSigma);
+    fitOut = weighted_line_fit(Tout.logR, Tout.logSigma, Tout.err_logSigma);
+    xIn = linspace(min(Tin.logR), max(Tin.logR), 200)';
+    xOut = linspace(min(Tout.logR), max(Tout.logR), 200)';
+    plot(ax, 10.^xIn, 10.^(fitIn.slope.*xIn + fitIn.intercept), '--', 'Color','k', 'LineWidth',1.2, 'DisplayName','Broken fit');
+    plot(ax, 10.^xOut, 10.^(fitOut.slope.*xOut + fitOut.intercept), '--', 'Color','k', 'LineWidth',1.2, 'HandleVisibility','off');
+    xline(ax, d.R_cp_arcsec, ':', 'LineWidth',1.2, 'DisplayName','$R_{\rm cp}$');
+    xline(ax, get_rh_arcsec(cfg), '-.', 'LineWidth',0.9, 'DisplayName','$r_h$');
+    set(ax,'XScale','log','YScale','log');
+    xlabel(ax, '$R$ [arcsec]', 'Interpreter','latex');
+    ylabel(ax, '$\sigma$ [km s$^{-1}$]', 'Interpreter','latex');
+    title(ax, sprintf('%s velocity-dispersion profile', cfg.clusterName), 'Interpreter','none');
+    legend(ax, 'Location','southwest', 'FontSize',7, 'Interpreter','latex');
+    export_figures(fig, cfg.figDir, 'ngc5139_profile_with_nonparametric_fits', cfg);
+end
+function plot_by_source(ax, T)
+    sources = unique(T.Type, 'stable');
+    for i = 1:numel(sources)
+        s = char(sources(i));
+        m = T.Type == s;
+        [marker, fill] = source_style(s);
+        errorbar(ax, T.R_arcsec(m), T.sigma_kms(m), T.err_eff_kms(m), marker, ...
+            'LineStyle','none', 'Color','k', 'MarkerFaceColor',fill, 'MarkerEdgeColor','k', 'MarkerSize',4, 'DisplayName',s);
+    end
+end
+function [marker, fill] = source_style(s)
+    switch s
+        case 'RV'
+            marker = 'o'; fill = [0.05 0.05 0.05];
+        case 'W15'
+            marker = 's'; fill = [0.45 0.45 0.45];
+        case 'K18'
+            marker = 'd'; fill = [0.75 0.75 0.75];
+        case 'VB21'
+            marker = '^'; fill = [0.90 0.90 0.90];
+        otherwise
+            marker = 'p'; fill = [0.65 0.65 0.65];
+    end
+end
+function plot_bic_curve(T, d, cfg)
+    fig = make_fig(cfg.columnWidthIn, cfg.figHeightIn, cfg);
+    ax = axes(fig); hold(ax,'on'); box(ax,'on'); grid(ax,'on');
+    plot(ax, d.BIC_curve_R_arcsec, d.BIC_curve_values, 'o-', 'Color','k', 'MarkerFaceColor',[0.5 0.5 0.5], 'MarkerSize',4);
+    xline(ax, d.R_cp_arcsec, '--', 'LineWidth',1.1);
+    set(ax,'XScale','log');
+    xlabel(ax, 'Candidate $R_{\rm cp}$ [arcsec]', 'Interpreter','latex');
+    ylabel(ax, '${\rm BIC}_{\rm broken}$', 'Interpreter','latex');
+    title(ax, 'BIC changepoint search', 'Interpreter','latex');
+    export_figures(fig, cfg.figDir, 'ngc5139_bic_changepoint_curve', cfg);
+end
+function plot_bootstrap_distributions(B, d, cfg)
+    fig = make_fig(cfg.wideWidthIn, cfg.wideHeightIn, cfg);
+    tl = tiledlayout(fig, 2, 2, 'TileSpacing','compact', 'Padding','compact');
+    vars = {'R_cp_arcsec','DeltaBIC_break','Delta_gamma','KTS'};
+    labels = {'$R_{\rm cp}$ [arcsec]','$\Delta{\rm BIC}$','$\Delta\gamma$','KTS'};
+    values = [d.R_cp_arcsec, d.DeltaBIC_break, d.Delta_gamma, d.KTS];
+    for i = 1:4
+        ax = nexttile(tl); hold(ax,'on'); box(ax,'on'); grid(ax,'on');
+        histogram(ax, B.(vars{i}), 30, 'FaceColor',[0.70 0.70 0.70], 'EdgeColor','k');
+        xline(ax, values(i), '--', 'LineWidth',1.1);
+        xlabel(ax, labels{i}, 'Interpreter','latex');
+        ylabel(ax, 'Bootstrap count', 'Interpreter','latex');
+    end
+    export_figures(fig, cfg.figDir, 'ngc5139_bootstrap_distributions', cfg);
+end
+function plot_jackknife_sensitivity(J, d, cfg)
+    fig = make_fig(cfg.columnWidthIn, cfg.figHeightIn, cfg);
+    ax = axes(fig); hold(ax,'on'); box(ax,'on'); grid(ax,'on');
+    scatter(ax, J.Removed_R_arcsec, J.Delta_gamma, 35, 'o', 'filled', 'MarkerFaceColor',[0.55 0.55 0.55], 'MarkerEdgeColor','k');
+    yline(ax, d.Delta_gamma, '--', 'LineWidth',1.1);
+    set(ax,'XScale','log');
+    xlabel(ax, 'Removed-bin radius [arcsec]', 'Interpreter','latex');
+    ylabel(ax, 'Jackknife $\Delta\gamma$', 'Interpreter','latex');
+    title(ax, 'Jackknife sensitivity', 'Interpreter','latex');
+    export_figures(fig, cfg.figDir, 'ngc5139_jackknife_sensitivity', cfg);
+end
+function plot_outer_bin_leverage(O, d, cfg)
+    % Visualise how the inferred transition responds when the outermost
+    % radial bins are removed sequentially.
+    if isempty(O) || height(O) == 0
+        return;
+    end
+
+    fig = make_fig(cfg.wideWidthIn, cfg.figHeightIn, cfg);
+    tl = tiledlayout(fig, 1, 2, 'TileSpacing','compact', 'Padding','compact');
+
+    % Left panel: response of the slope contrast
+    ax1 = nexttile(tl);
+    hold(ax1,'on'); box(ax1,'on'); grid(ax1,'on');
+
+    plot(ax1, O.N_outer_bins_removed, O.Delta_gamma, 'o-', ...
+        'Color','k', ...
+        'MarkerFaceColor',[0.65 0.65 0.65], ...
+        'MarkerEdgeColor','k', ...
+        'LineWidth',1.1, ...
+        'MarkerSize',5, ...
+        'DisplayName','Outer-bin removed');
+
+    yline(ax1, d.Delta_gamma, '--', ...
+        'Color','k', ...
+        'LineWidth',1.0, ...
+        'DisplayName','Full profile');
+
+    xlabel(ax1, 'Number of outer bins removed', 'Interpreter','latex');
+    ylabel(ax1, '$\Delta\gamma$', 'Interpreter','latex');
+    title(ax1, 'Outer-bin leverage on $\Delta\gamma$', 'Interpreter','latex');
+    legend(ax1, 'Location','best', 'FontSize',7, 'Interpreter','latex');
+
+    % Right panel: response of formal transition evidence
+    ax2 = nexttile(tl);
+    hold(ax2,'on'); box(ax2,'on'); grid(ax2,'on');
+
+    yyaxis(ax2,'left');
+    plot(ax2, O.N_outer_bins_removed, O.KTS, 's-', ...
+        'Color','k', ...
+        'MarkerFaceColor',[0.75 0.75 0.75], ...
+        'MarkerEdgeColor','k', ...
+        'LineWidth',1.1, ...
+        'MarkerSize',5);
+    yline(ax2, cfg.KTS_strong, ':', 'Color','k', 'LineWidth',0.9);
+    ylabel(ax2, 'KTS', 'Interpreter','latex');
+
+    yyaxis(ax2,'right');
+    plot(ax2, O.N_outer_bins_removed, O.DeltaBIC_break, 'd--', ...
+        'Color',[0.35 0.35 0.35], ...
+        'MarkerFaceColor',[0.90 0.90 0.90], ...
+        'MarkerEdgeColor','k', ...
+        'LineWidth',1.1, ...
+        'MarkerSize',5);
+    yline(ax2, cfg.BIC_moderate, ':', 'Color',[0.35 0.35 0.35], 'LineWidth',0.9);
+    ylabel(ax2, '$\Delta{\rm BIC}$', 'Interpreter','latex');
+
+    xlabel(ax2, 'Number of outer bins removed', 'Interpreter','latex');
+    title(ax2, 'Outer-bin leverage on evidence', 'Interpreter','latex');
+
+    export_figures(fig, cfg.figDir, 'ngc5139_outer_bin_leverage', cfg);
+end
+
+function plot_source_family_profiles(Trv, Tw15, Tk18, Tvb21, d, cfg)
+    fig = make_fig(cfg.columnWidthIn, cfg.figHeightIn, cfg);
+    ax = axes(fig); hold(ax,'on'); box(ax,'on'); grid(ax,'on');
+    if ~isempty(Trv), plot_by_source(ax, Trv); end
+    if ~isempty(Tw15), plot_by_source(ax, Tw15); end
+    if ~isempty(Tk18), plot_by_source(ax, Tk18); end
+    if ~isempty(Tvb21), plot_by_source(ax, Tvb21); end
+    xline(ax, d.R_cp_arcsec, ':', 'LineWidth',1.1, 'DisplayName','Main $R_{\rm cp}$');
+    set(ax,'XScale','log','YScale','log');
+    xlabel(ax, '$R$ [arcsec]', 'Interpreter','latex');
+    ylabel(ax, '$\sigma$ [km s$^{-1}$]', 'Interpreter','latex');
+    title(ax, 'Source-family profile composition', 'Interpreter','latex');
+    legend(ax, 'Location','southwest', 'FontSize',7, 'Interpreter','latex');
+    export_figures(fig, cfg.figDir, 'ngc5139_source_family_profiles', cfg);
+end
+function plot_synthetic_false_positive(S, cfg)
+    fig = make_fig(cfg.columnWidthIn, cfg.figHeightIn, cfg);
+    ax = axes(fig); hold(ax,'on'); box(ax,'on'); grid(ax,'on');
+    scatter(ax, S.DeltaBIC_break, S.KTS, 14, 'o', 'MarkerFaceColor',[0.75 0.75 0.75], 'MarkerEdgeColor','none');
+    xline(ax, cfg.BIC_moderate, '--', 'LineWidth',1.0);
+    yline(ax, cfg.KTS_strong, '--', 'LineWidth',1.0);
+    xlabel(ax, '$\Delta{\rm BIC}$', 'Interpreter','latex');
+    ylabel(ax, 'KTS', 'Interpreter','latex');
+    title(ax, 'Smooth-profile false-positive test', 'Interpreter','latex');
+    export_figures(fig, cfg.figDir, 'ngc5139_synthetic_false_positive_plane', cfg);
+end
+function plot_summary_diagnostic_panel(T, B, sourceT, d, cfg)
+    fig = make_fig(cfg.wideWidthIn, cfg.wideHeightIn, cfg);
+    tl = tiledlayout(fig, 2, 2, 'TileSpacing','compact', 'Padding','compact');
+    ax1 = nexttile(tl); hold(ax1,'on'); box(ax1,'on'); grid(ax1,'on');
+    plot_by_source(ax1, T);
+    xline(ax1, d.R_cp_arcsec, ':', 'LineWidth',1.0);
+    set(ax1,'XScale','log','YScale','log');
+    xlabel(ax1,'$R$ [arcsec]','Interpreter','latex'); ylabel(ax1,'$\sigma$ [km s$^{-1}$]','Interpreter','latex'); title(ax1,'Profile','Interpreter','latex');
+    ax2 = nexttile(tl); hold(ax2,'on'); box(ax2,'on'); grid(ax2,'on');
+    plot(ax2, d.BIC_curve_R_arcsec, d.BIC_curve_values, 'o-', 'Color','k', 'MarkerFaceColor',[0.65 0.65 0.65], 'MarkerSize',3);
+    xline(ax2, d.R_cp_arcsec, '--'); set(ax2,'XScale','log');
+    xlabel(ax2,'$R_{\rm cp}$ [arcsec]','Interpreter','latex'); ylabel(ax2,'BIC','Interpreter','latex'); title(ax2,'Changepoint','Interpreter','latex');
+    ax3 = nexttile(tl); hold(ax3,'on'); box(ax3,'on'); grid(ax3,'on');
+    histogram(ax3, B.Delta_gamma, 30, 'FaceColor',[0.70 0.70 0.70], 'EdgeColor','k');
+    xline(ax3, d.Delta_gamma, '--'); xlabel(ax3,'$\Delta\gamma$','Interpreter','latex'); ylabel(ax3,'Count','Interpreter','latex'); title(ax3,'Bootstrap','Interpreter','latex');
+    ax4 = nexttile(tl); hold(ax4,'on'); box(ax4,'on'); grid(ax4,'on');
+    bar(ax4, categorical(sourceT.Profile), sourceT.gamma_single, 'FaceColor',[0.70 0.70 0.70], 'EdgeColor','k');
+    ylabel(ax4,'Global slope','Interpreter','latex'); title(ax4,'Source-family slopes','Interpreter','latex');
+    export_figures(fig, cfg.figDir, 'ngc5139_summary_diagnostic_panel', cfg);
+end
+%% ========================================================================
+% PRINT SUMMARY
+%% ========================================================================
+function print_final_summary(d, cfg)
+    fprintf('\n================ FINAL NGC 5139 ATLAS DIAGNOSTICS ================\n');
+    fprintf('Cluster                         : %s / %s\n', cfg.clusterName, cfg.commonName);
+    fprintf('Profile used                    : %s\n', cfg.useProfile);
+    fprintf('N bins                          : %d\n', d.N_bins);
+    fprintf('Radial range                    : %.2f -- %.2f arcsec\n', d.R_min_arcsec, d.R_max_arcsec);
+    fprintf('Physical radial range           : %.3f -- %.3f pc\n', d.R_min_pc, d.R_max_pc);
+    fprintf('Coverage Rmax/rh                : %.3f (%s)\n', d.Coverage_Rmax_rh, d.CoverageFlag);
+    fprintf('Source types                    : %s\n', d.SourceTypes);
+    fprintf('Source consistency              : %s\n', d.SourceConsistencyFlag);
+    fprintf('Median relative error           : %.3f (%s)\n', d.Median_rel_error, d.ErrorFlag);
+    fprintf('R_cp                            : %.3f +/- %.3f arcsec\n', d.R_cp_arcsec, d.R_cp_boot_std);
+    fprintf('DeltaBIC_break                  : %.3f (%s)\n', d.DeltaBIC_break, d.BICFlag);
+    fprintf('gamma_single                    : %.5f +/- %.5f\n', d.gamma_single, d.gamma_single_err);
+    fprintf('gamma_in                        : %.5f +/- %.5f\n', d.gamma_in, d.gamma_in_err);
+    fprintf('gamma_out                       : %.5f +/- %.5f\n', d.gamma_out, d.gamma_out_err);
+    fprintf('Delta_gamma                     : %.5f +/- %.5f\n', d.Delta_gamma, d.Delta_gamma_err);
+    fprintf('KTS                             : %.3f (%s)\n', d.KTS, d.KTSFlag);
+  fprintf('logKCI                          : %.5f +/- %.5f\n', ...
+    d.logKCI, d.logKCI_boot_std);
+    fprintf('Jackknife Delta_gamma std       : %.5f\n', d.Jack_Delta_gamma_std);
+fprintf('Outer-bin S_out                 : %.5f\n', d.Outer_S_out);
+fprintf('Outer-bin max |Rcp shift|       : %.5f arcsec\n', d.Outer_max_abs_R_cp_change);
+fprintf('Outer-bin evidence changed      : %s\n', logical_to_text(d.OuterEvidenceChanged));
+fprintf('Outer-bin sensitive             : %s\n', logical_to_text(d.OuterBinSensitive));
+    fprintf('Synthetic probable+robust FPR   : %.4f\n', d.Synthetic_probable_or_robust_FPR);
+    fprintf('Final class                     : %s\n', d.FinalClass);
+    fprintf('Interpretation                  : %s\n', d.Interpretation);
+    fprintf('==================================================================\n');
+end
+%% ========================================================================
+% GENERAL UTILITY FUNCTIONS
+%% ========================================================================
+function set_global_plot_style(cfg)
+    set(groot, 'defaultAxesFontName', cfg.fontName);
+    set(groot, 'defaultTextFontName', cfg.fontName);
+    set(groot, 'defaultAxesFontSize', cfg.fontSize);
+    set(groot, 'defaultAxesLineWidth', 0.9);
+    set(groot, 'defaultLineLineWidth', 1.1);
+    set(groot, 'defaultFigureColor', 'w');
+end
+function fig = make_fig(w, h, cfg)
+    fig = figure('Color','w', 'Units','inches', 'Position',[1 1 w h], 'PaperPositionMode','auto');
+    set(fig, 'Renderer','painters');
+end
+function export_figures(fig, outDir, baseName, cfg)
+    ensure_dir(outDir);
+    if cfg.exportPDF
+        pdfFile = fullfile(outDir, [baseName '.pdf']);
+        try
+            exportgraphics(fig, pdfFile, 'ContentType','vector');
+        catch
+            print(fig, pdfFile, '-dpdf', '-painters');
+        end
+    end
+    if cfg.exportPNG
+        pngFile = fullfile(outDir, [baseName '.png']);
+        try
+            exportgraphics(fig, pngFile, 'Resolution', cfg.pngDPI);
+        catch
+            print(fig, pngFile, '-dpng', ['-r' num2str(cfg.pngDPI)]);
+        end
+    end
+end
+function ensure_dir(d)
+    if ~exist(d, 'dir')
+        mkdir(d);
+    end
+end
+function txt = logical_to_text(x)
+    if x
+        txt = 'yes';
+    else
+        txt = 'no';
+    end
+end
