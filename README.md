@@ -1,13 +1,14 @@
 # sobirturaev72_Nonparametric-GC-Kinematic-Atlas
-MATLAB pipeline for a reliability-tested, non-parametric atlas of projected velocity-dispersion profile transitions in Milky Way globular clusters, including changepoint diagnostics, bootstrap/jackknife validation, source-family tests, and synthetic recovery experiments.
+
 # Non-Parametric Kinematic Atlas of Globular Cluster Velocity-Dispersion Transitions
 
 This repository contains the MATLAB analysis pipeline developed for a reliability-tested, non-parametric atlas of projected velocity-dispersion profile transitions in Milky Way globular clusters.
 
 The code accompanies the manuscript:
 
-> **[Insert final manuscript title here]**  
-> Q. Yuldoshev et al.  
+> Title: Radial Kinematic Transitions in Milky Way Globular Clusters: 
+A Reliability-tested Non-parametric Atlas of Projected Velocity-dispersion Profiles  
+> S.J. Turaev et al.  
 > Submitted to *Monthly Notices of the Royal Astronomical Society*.
 
 The pipeline analyses binned projected velocity-dispersion profiles, identifies statistically supported radial kinematic transitions, and evaluates their robustness through a multi-layer validation framework.
